@@ -96,16 +96,19 @@ create table payment_groups (
 -- ─────────────────────────────────────────────
 -- EXTRA COSTS: free-form line items on a session (water, penalties,
 -- parking, snacks…). Each item is either charged in full to one payment
--- group, or — when payment_group_id is null — split across everyone by
--- headcount. Extras are pass-through: collected and paid straight back
--- out, so they don't change "funds generated".
+-- group, or — when payment_group_id is null — split by headcount across
+-- everyone (split_scope 'everyone') or across regulars only ('regulars').
+-- Extras are pass-through: collected and paid straight back out, so they
+-- don't change "funds generated".
 -- ─────────────────────────────────────────────
 create table extra_costs (
   id uuid primary key default gen_random_uuid(),
   session_id uuid not null references sessions(id) on delete cascade,
   label text not null,
   amount numeric(10,2) not null default 0,
-  payment_group_id uuid references payment_groups(id) on delete cascade, -- null = split among everyone
+  payment_group_id uuid references payment_groups(id) on delete cascade, -- null = split (see split_scope)
+  split_scope text not null default 'everyone'
+    check (split_scope in ('everyone', 'regulars')),
   created_at timestamptz not null default now()
 );
 
@@ -203,7 +206,10 @@ create index match_players_entry_idx on match_players (entry_id);
 -- the sum of headcounts in that session.
 create view session_summary with (security_invoker = on) as
 with head_totals as (
-  select session_id, sum(headcount) as total_headcount
+  select
+    session_id,
+    sum(headcount) as total_headcount,
+    sum(headcount) filter (where payer_status_snapshot <> 'guest') as regular_headcount
   from payment_groups
   group by session_id
 ),
@@ -226,7 +232,10 @@ rates as (
   left join head_totals ht on ht.session_id = s.id
 ),
 split_extras as (
-  select session_id, sum(amount) as split_total
+  select
+    session_id,
+    sum(amount) filter (where split_scope <> 'regulars') as split_total,
+    sum(amount) filter (where split_scope = 'regulars')  as regular_split_total
   from extra_costs
   where payment_group_id is null
   group by session_id
@@ -236,6 +245,22 @@ direct_extras as (
   from extra_costs
   where payment_group_id is not null
   group by payment_group_id
+),
+-- each group's direct items + its share of the everyone-split ones
+-- + (regulars only) its share of the regulars-only ones
+group_extras as (
+  select
+    pg.id as group_id,
+    coalesce(de.direct_total, 0)
+      + coalesce(se.split_total / nullif(ht.total_headcount, 0), 0) * pg.headcount
+      + case
+          when pg.payer_status_snapshot = 'guest' then 0
+          else coalesce(se.regular_split_total / nullif(ht.regular_headcount, 0), 0) * pg.headcount
+        end as extras_total
+  from payment_groups pg
+  left join head_totals   ht on ht.session_id = pg.session_id
+  left join split_extras  se on se.session_id = pg.session_id
+  left join direct_extras de on de.payment_group_id = pg.id
 )
 select
   pg.id as group_id,
@@ -247,19 +272,14 @@ select
   pg.headcount,
   coalesce(r.court_unit_cost, 0) * pg.headcount as court_total,
   coalesce(r.shuttle_unit_cost, 0) * pg.headcount as shuttle_total,
-  coalesce(de.direct_total, 0)
-    + coalesce(se.split_total, 0) / nullif(ht.total_headcount, 0) * pg.headcount as extras_total,
+  ge.extras_total,
   (coalesce(r.court_unit_cost, 0) + coalesce(r.shuttle_unit_cost, 0)) * pg.headcount
-    + coalesce(de.direct_total, 0)
-    + coalesce(se.split_total, 0) / nullif(ht.total_headcount, 0) * pg.headcount as actual_cost,
+    + ge.extras_total as actual_cost,
   case
     when pg.payer_status_snapshot = 'guest'
-      then s.guest_fixed_rate * pg.headcount
-           + coalesce(de.direct_total, 0)
-           + coalesce(se.split_total, 0) / nullif(ht.total_headcount, 0) * pg.headcount
+      then s.guest_fixed_rate * pg.headcount + ge.extras_total
     else (coalesce(r.court_unit_cost, 0) + coalesce(r.shuttle_unit_cost, 0)) * pg.headcount
-           + coalesce(de.direct_total, 0)
-           + coalesce(se.split_total, 0) / nullif(ht.total_headcount, 0) * pg.headcount
+           + ge.extras_total
   end as amount_to_pay,
   case
     when pg.payer_status_snapshot = 'guest'
@@ -270,10 +290,8 @@ select
 from payment_groups pg
 join sessions s on s.id = pg.session_id
 join players p on p.id = pg.payer_id
-left join head_totals ht on ht.session_id = s.id
 left join rates r on r.session_id = s.id
-left join split_extras se on se.session_id = s.id
-left join direct_extras de on de.payment_group_id = pg.id;
+join group_extras ge on ge.group_id = pg.id;
 
 -- ─────────────────────────────────────────────
 -- Row Level Security

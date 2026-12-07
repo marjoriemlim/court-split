@@ -8,11 +8,16 @@ import {
   shuttleLines,
   shuttleTotals,
   extrasSummary,
+  isRegularsOnly,
+  regularHeadcount,
   totalHeadcount,
   money,
   peso,
   netFundAdjustments,
 } from '../lib/calc'
+
+// "Applies to" value for a line split among regulars only (never a real payment_group id).
+const REGULARS = '@regulars'
 
 const pad = (n) => String(n).padStart(2, '0')
 const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
@@ -174,7 +179,7 @@ export default function SessionPage() {
   const [costLabel, setCostLabel] = useState('')
   const [costAmount, setCostAmount] = useState('')
   const [costKind, setCostKind] = useState('charge') // 'charge' adds, 'credit' subtracts
-  const [costTarget, setCostTarget] = useState('') // '' = split among everyone, else payment_group id
+  const [costTarget, setCostTarget] = useState('') // '' = split among everyone, REGULARS = regulars only, else payment_group id
   const [editingExtraId, setEditingExtraId] = useState(null) // set → the form edits that line instead of adding
   const costFormRef = useRef(null)
 
@@ -705,7 +710,7 @@ export default function SessionPage() {
     setCostKind(amount < 0 ? 'credit' : 'charge')
     setCostLabel(x.label)
     setCostAmount(String(Math.abs(amount)))
-    setCostTarget(x.payment_group_id || '')
+    setCostTarget(x.payment_group_id || (isRegularsOnly(x) ? REGULARS : ''))
     costFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }
 
@@ -714,7 +719,8 @@ export default function SessionPage() {
     e.preventDefault()
     if (!costLabel.trim() || costAmount === '' || Number.isNaN(Number(costAmount))) return
     await flushRoster()
-    let target = costTarget || null
+    const regularsOnly = costTarget === REGULARS
+    let target = regularsOnly ? null : costTarget || null
     if (target && isTemp(target)) {
       target = idByPayer.current.get(target.slice(TEMP.length)) || null
     }
@@ -724,6 +730,7 @@ export default function SessionPage() {
       // charge into a credit behind your back
       amount: Math.abs(Number(costAmount) || 0) * (costKind === 'credit' ? -1 : 1),
       payment_group_id: target,
+      split_scope: regularsOnly ? 'regulars' : 'everyone',
     }
     const query = editingExtraId
       ? supabase.from('extra_costs').update(fields).eq('id', editingExtraId)
@@ -835,7 +842,8 @@ export default function SessionPage() {
 
   const headTotal = totalHeadcount(groups)
   const rates = resolveRates(session, headTotal)
-  const exSummary = extrasSummary(extras, headTotal)
+  const regularHead = regularHeadcount(groups)
+  const exSummary = extrasSummary(extras, headTotal, regularHead)
   const splitMode = session.court_fee_mode === 'split'
   const totals = calcSessionTotals(session, groups, extras)
   const notYetIn = players.filter((p) => !groupByPayer.has(p.id))
@@ -843,7 +851,7 @@ export default function SessionPage() {
   // Who has settled up so far, and what is still owed.
   const payStatus = groups.reduce(
     (acc, g) => {
-      const amount = calcGroup(session, g, headTotal, extras).amountToPay
+      const amount = calcGroup(session, g, headTotal, extras, regularHead).amountToPay
       if (g.paid_at) {
         acc.paidCount += 1
         acc.collected += amount
@@ -890,6 +898,12 @@ export default function SessionPage() {
   const typeName = (l) => shuttleTypes.find((t) => t.id === l.type_id)?.name || l.name || 'Shuttle'
 
   const targetName = (gid) => groups.find((g) => g.id === gid)?.players?.name || 'Unknown'
+  const scopeLabel = (x) =>
+    x.payment_group_id
+      ? targetName(x.payment_group_id)
+      : isRegularsOnly(x)
+        ? 'split among regulars only'
+        : 'split among everyone'
 
   // Ledger rows: bucket payment groups by the payer's player-group so couples bill as one line.
   const byPlayerGroup = new Map()
@@ -907,7 +921,7 @@ export default function SessionPage() {
     const mates = gid ? byPlayerGroup.get(gid) : null
     if (mates && mates.length >= 2) {
       mates.forEach((m) => done.add(m.id))
-      const parts = mates.map((m) => ({ row: m, calc: calcGroup(session, m, headTotal, extras) }))
+      const parts = mates.map((m) => ({ row: m, calc: calcGroup(session, m, headTotal, extras, regularHead) }))
       const sum = (fn) => parts.reduce((s, p) => s + fn(p), 0)
       ledgerRows.push({
         type: 'group',
@@ -927,7 +941,7 @@ export default function SessionPage() {
       })
     } else {
       done.add(g.id)
-      ledgerRows.push({ type: 'solo', key: g.id, row: g, calc: calcGroup(session, g, headTotal, extras) })
+      ledgerRows.push({ type: 'solo', key: g.id, row: g, calc: calcGroup(session, g, headTotal, extras, regularHead) })
     }
   }
 
@@ -1009,7 +1023,7 @@ export default function SessionPage() {
         ),
         adjustments: extras.map((x) => ({
           label: x.label,
-          scope: x.payment_group_id ? targetName(x.payment_group_id) : 'split among everyone',
+          scope: scopeLabel(x),
           amount: Number(x.amount) || 0,
         })),
         totalFunds: totals.totalFunds,
@@ -1276,7 +1290,8 @@ export default function SessionPage() {
         <p className="hint" style={{ marginTop: 0 }}>
           <strong>Charges</strong> add — water, penalties, parking, snacks.{' '}
           <strong>Credits</strong> subtract — someone who bought the shuttles for the group, or is
-          carrying an overpayment forward. Either can hit one payer or be split across everyone by headcount.
+          carrying an overpayment forward. Either can hit one payer, or be split by headcount across everyone or
+          across regulars only.
         </p>
 
         {extras.length > 0 && (
@@ -1291,7 +1306,7 @@ export default function SessionPage() {
                   <span className="extra-name">{x.label}</span>
                   <span className="extra-target">
                     {credit ? 'credit ' : ''}
-                    {x.payment_group_id ? `→ ${targetName(x.payment_group_id)}` : '→ split among everyone'}
+                    {`→ ${scopeLabel(x)}`}
                   </span>
                   <span className="extra-amount">{peso(x.amount)}</span>
                   <button className="danger-link" onClick={() => startEditExtra(x)}>Edit</button>
@@ -1344,6 +1359,7 @@ export default function SessionPage() {
               <label>Applies to</label>
               <select value={costTarget} onChange={(e) => setCostTarget(e.target.value)}>
                 <option value="">Split among everyone</option>
+                <option value={REGULARS}>Split among regulars only</option>
                 {groups.map((g) => (
                   <option key={g.id} value={g.id}>
                     {g.players?.name}
@@ -1371,6 +1387,16 @@ export default function SessionPage() {
             {headTotal > 0
               ? `${peso(exSummary.splitUnit)} per person`
               : 'per-person share shows once players are added'}
+            .
+          </p>
+        )}
+        {exSummary.regularSplitTotal !== 0 && (
+          <p className="hint">
+            Regulars-only {exSummary.regularSplitTotal < 0 ? 'credits' : 'costs'} total{' '}
+            {peso(exSummary.regularSplitTotal)} —{' '}
+            {regularHead > 0
+              ? `${peso(exSummary.regularSplitUnit)} per regular (${regularHead} regular${regularHead === 1 ? '' : 's'}); guests pay none of it`
+              : 'no regulars in this session yet, so nobody is charged for it'}
             .
           </p>
         )}
