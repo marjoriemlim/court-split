@@ -904,6 +904,13 @@ export default function SessionPage() {
       : isRegularsOnly(x)
         ? 'split among regulars only'
         : 'split among everyone'
+  // Per-person figure for a split line, e.g. "₱713.90 each × 12 people".
+  const shareLabel = (x) => {
+    if (x.payment_group_id) return ''
+    const n = isRegularsOnly(x) ? regularHead : headTotal
+    if (!n) return ''
+    return `${peso((Number(x.amount) || 0) / n)} each × ${n} ${n === 1 ? 'person' : 'people'}`
+  }
 
   // Ledger rows: bucket payment groups by the payer's player-group so couples bill as one line.
   const byPlayerGroup = new Map()
@@ -1024,6 +1031,7 @@ export default function SessionPage() {
         adjustments: extras.map((x) => ({
           label: x.label,
           scope: scopeLabel(x),
+          share: shareLabel(x),
           amount: Number(x.amount) || 0,
         })),
         totalFunds: totals.totalFunds,
@@ -1307,6 +1315,7 @@ export default function SessionPage() {
                   <span className="extra-target">
                     {credit ? 'credit ' : ''}
                     {`→ ${scopeLabel(x)}`}
+                    {shareLabel(x) && ` · ${shareLabel(x)}`}
                   </span>
                   <span className="extra-amount">{peso(x.amount)}</span>
                   <button className="danger-link" onClick={() => startEditExtra(x)}>Edit</button>
