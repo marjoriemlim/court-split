@@ -64,10 +64,21 @@ export function resolveRates(session, headTotal) {
   return { players, shuttleCount, shuttleTotalCost, shuttleUnitCost, courtFeeTotal, courtUnitCost }
 }
 
+const isGuestGroup = (g) => g.payer_status_snapshot === 'guest'
+
+/** Sum of headcounts in payment groups whose payer is a regular. */
+export function regularHeadcount(groups) {
+  return totalHeadcount((groups || []).filter((g) => !isGuestGroup(g)))
+}
+
+/** True for a split line that only regulars share (guests pay none of it). */
+export const isRegularsOnly = (e) => !e.payment_group_id && e.split_scope === 'regulars'
+
 /**
- * Additional costs are free-form line items ({ label, amount, payment_group_id }).
- * - payment_group_id set   → charged in full to that one payment group
- * - payment_group_id null  → split across everyone by headcount
+ * Additional costs are free-form line items ({ label, amount, payment_group_id, split_scope }).
+ * - payment_group_id set                        → charged in full to that one payment group
+ * - payment_group_id null, split_scope everyone → split across everyone by headcount
+ * - payment_group_id null, split_scope regulars → split across regulars only by headcount
  *
  * A negative `amount` is a credit: someone who bought the shuttles for the
  * group, or is carrying an overpayment forward. The arithmetic is identical —
@@ -75,26 +86,36 @@ export function resolveRates(session, headTotal) {
  *
  * @param {Array} extras
  * @param {number} headTotal - sum of all headcounts in the session
+ * @param {number} [regularHead] - sum of regulars' headcounts in the session
  */
-export function extrasSummary(extras, headTotal) {
+export function extrasSummary(extras, headTotal, regularHead = 0) {
   const list = extras || []
-  const split = list.filter((e) => !e.payment_group_id)
+  const amt = (rows) => rows.reduce((s, e) => s + (Number(e.amount) || 0), 0)
+  const split = list.filter((e) => !e.payment_group_id && !isRegularsOnly(e))
+  const regularSplit = list.filter(isRegularsOnly)
   const direct = list.filter((e) => e.payment_group_id)
-  const splitTotal = split.reduce((s, e) => s + (Number(e.amount) || 0), 0)
-  const directTotal = direct.reduce((s, e) => s + (Number(e.amount) || 0), 0)
+  const splitTotal = amt(split)
+  const regularSplitTotal = amt(regularSplit)
+  const directTotal = amt(direct)
   const players = Number(headTotal) > 0 ? Number(headTotal) : 0
+  const regulars = Number(regularHead) > 0 ? Number(regularHead) : 0
   const splitUnit = players ? splitTotal / players : 0
-  return { split, direct, splitTotal, directTotal, splitUnit }
+  const regularSplitUnit = regulars ? regularSplitTotal / regulars : 0
+  return { split, regularSplit, direct, splitTotal, regularSplitTotal, directTotal, splitUnit, regularSplitUnit }
 }
 
-/** Extra-cost amount owed by one payment group: its own direct items + its share of the split ones. */
-export function extrasForGroup(extras, group, headTotal) {
+/**
+ * Extra-cost amount owed by one payment group: its own direct items + its
+ * share of the everyone-split ones + (regulars only) its share of the
+ * regulars-only ones.
+ */
+export function extrasForGroup(extras, group, headTotal, regularHead = 0) {
   const headcount = Number(group.headcount) || 0
-  const { splitUnit } = extrasSummary(extras, headTotal)
+  const { splitUnit, regularSplitUnit } = extrasSummary(extras, headTotal, regularHead)
   const directTotal = (extras || [])
     .filter((e) => e.payment_group_id === group.id)
     .reduce((s, e) => s + (Number(e.amount) || 0), 0)
-  const splitShare = splitUnit * headcount
+  const splitShare = (splitUnit + (isGuestGroup(group) ? 0 : regularSplitUnit)) * headcount
   return { directTotal, splitShare, total: directTotal + splitShare }
 }
 
@@ -103,13 +124,15 @@ export function extrasForGroup(extras, group, headTotal) {
  * @param {Object} group - { id, payer_status_snapshot, headcount }
  * @param {number} [headTotal] - sum of all headcounts in the session; defaults to this group's own headcount
  * @param {Array} [extras] - all additional-cost rows for the session
+ * @param {number} [regularHead] - sum of regulars' headcounts; defaults to this group's own if it is a regular
  */
-export function calcGroup(session, group, headTotal, extras) {
+export function calcGroup(session, group, headTotal, extras, regularHead) {
   const headcount = Number(group.headcount) || 1
   const head = headTotal == null ? headcount : headTotal
+  const regHead = regularHead == null ? (isGuestGroup(group) ? 0 : headcount) : regularHead
 
   const { shuttleUnitCost, courtUnitCost } = resolveRates(session, head)
-  const ex = extrasForGroup(extras, group, head)
+  const ex = extrasForGroup(extras, group, head, regHead)
 
   const courtTotal = courtUnitCost * headcount
   const shuttleTotal = shuttleUnitCost * headcount
@@ -142,9 +165,10 @@ export function calcGroup(session, group, headTotal, extras) {
 
 export function calcSessionTotals(session, groups, extras) {
   const headTotal = totalHeadcount(groups)
+  const regularHead = regularHeadcount(groups)
   return (groups || []).reduce(
     (acc, g) => {
-      const r = calcGroup(session, g, headTotal, extras)
+      const r = calcGroup(session, g, headTotal, extras, regularHead)
       acc.totalCollected += r.amountToPay
       acc.totalFunds += r.fundsGenerated
       return acc
