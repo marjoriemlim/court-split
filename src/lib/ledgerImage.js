@@ -42,7 +42,8 @@ function rowHeight(r) {
  * @param {number} [d.shuttleTotal] - combined cost of every shuttle type
  * @param {Array}  d.rows        - { name, sub, status, paid, partPaid, headcount,
  *                                  adj (costs/credits on this line), funds (guest earnings), amount }
- * @param {Array}  [d.adjustments] - { label, scope, amount } itemised costs/credits
+ * @param {Array}  [d.adjustments] - { label, scope, share?, amount } itemised costs/credits;
+ *                                  share is the per-person line for split ones
  * @param {number} d.totalFunds
  * @param {number} [d.totalAccumulated] - all-time guest surplus, this session included
  * @param {(n:number)=>string} d.fmt - peso formatter
@@ -52,7 +53,8 @@ export function drawLedgerCanvas(d) {
   const fmt = d.fmt
   const sh = d.shuttles || []
   const adj = d.adjustments || []
-  const adjH = adj.length ? 26 + adj.length * 20 + 10 : 0
+  const adjRowH = (a) => (a.share ? 34 : 20) // split lines get a per-person line under the scope
+  const adjH = adj.length ? 26 + adj.reduce((h, a) => h + adjRowH(a), 0) + 10 : 0
   const shuttleH = sh.length ? 6 + sh.length * 20 + (sh.length > 1 ? 28 : 0) + 36 : 0
   const rowsH = d.rows.reduce((h, r) => h + rowHeight(r), 0)
   // Figures for the green box. Collected / still-to-collect are left off the
@@ -263,12 +265,17 @@ export function drawLedgerCanvas(d) {
       ctx.font = `400 11px ${BODY}`
       ctx.fillStyle = C.inkSoft
       ctx.fillText(ellipsize(ctx, a.scope, R - 110 - scopeX), scopeX, y + 10)
+      if (a.share) {
+        ctx.font = `600 11px ${BODY}`
+        ctx.fillStyle = a.amount < 0 ? C.credit : C.ink
+        ctx.fillText(ellipsize(ctx, a.share, R - 110 - scopeX), scopeX, y + 24)
+      }
 
       ctx.textAlign = 'right'
       ctx.font = `600 12px ${BODY}`
       ctx.fillStyle = a.amount < 0 ? C.credit : C.ink
       ctx.fillText(fmt(a.amount), R, y + 10)
-      y += 20
+      y += adjRowH(a)
     }
     y += 10
   }
